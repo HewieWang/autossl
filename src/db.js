@@ -1,125 +1,132 @@
 const path = require('path');
 const fs = require('fs');
-const Database = require('better-sqlite3');
 
-const DATA_DIR = path.join(__dirname, '..', 'data');
+// 运行时数据写入临时目录，避免依赖打包目录的写权限
+const DATA_DIR = path.join(process.env.TMPDIR || '/tmp', 'ssl-auto-apply', 'data');
 if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
 
-const db = new Database(path.join(DATA_DIR, 'app.db'));
-db.pragma('journal_mode = WAL');
+const STORE_FILE = path.join(DATA_DIR, 'store.json');
 
-db.exec(`
-CREATE TABLE IF NOT EXISTS settings (
-  key TEXT PRIMARY KEY,
-  value TEXT
-);
-CREATE TABLE IF NOT EXISTS certs (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  domain TEXT UNIQUE NOT NULL,
-  email TEXT,
-  san TEXT,
-  status TEXT NOT NULL DEFAULT 'pending',
-  cert_dir TEXT,
-  issued_at INTEGER,
-  expiry INTEGER,
-  last_renewed INTEGER,
-  renew_count INTEGER DEFAULT 0,
-  error TEXT,
-  created_at INTEGER DEFAULT (strftime('%s','now'))
-);
-CREATE TABLE IF NOT EXISTS account (
-  id INTEGER PRIMARY KEY CHECK (id = 1),
-  prod_key TEXT,
-  staging_key TEXT
-);
-`);
+function emptyStore() {
+  return { seq: 0, settings: {}, certs: [], account: { prod_key: null, staging_key: null } };
+}
+
+function load() {
+  try {
+    const data = JSON.parse(fs.readFileSync(STORE_FILE, 'utf8'));
+    return {
+      seq: Number(data.seq) || 0,
+      settings: data.settings || {},
+      certs: Array.isArray(data.certs) ? data.certs : [],
+      account: data.account || { prod_key: null, staging_key: null },
+    };
+  } catch (e) {
+    return emptyStore();
+  }
+}
+
+const store = load();
+
+// 原子写入，降低进程异常退出导致文件损坏的风险
+function persist() {
+  const tmp = `${STORE_FILE}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(store));
+  fs.renameSync(tmp, STORE_FILE);
+}
+
+const nowSec = () => Math.floor(Date.now() / 1000);
 
 // ---------- settings ----------
 const getSetting = (key, def = null) => {
-  const row = db.prepare('SELECT value FROM settings WHERE key = ?').get(key);
-  if (!row) return def;
-  try { return JSON.parse(row.value); } catch { return def; }
+  return Object.prototype.hasOwnProperty.call(store.settings, key) ? store.settings[key] : def;
 };
+
 const setSetting = (key, value) => {
-  db.prepare(
-    'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
-  ).run(key, JSON.stringify(value));
+  store.settings[key] = value;
+  persist();
 };
 
 // ---------- account keys (ACME) ----------
-const getAccountKeys = () => {
-  const row = db.prepare('SELECT prod_key, staging_key FROM account WHERE id = 1').get();
-  return row || { prod_key: null, staging_key: null };
-};
+const getAccountKeys = () => ({
+  prod_key: store.account.prod_key || null,
+  staging_key: store.account.staging_key || null,
+});
+
 const saveAccountKey = (which, pem) => {
-  const col = which === 'staging' ? 'staging_key' : 'prod_key';
-  const exists = db.prepare('SELECT 1 FROM account WHERE id = 1').get();
-  if (exists) {
-    db.prepare(`UPDATE account SET ${col} = ? WHERE id = 1`).run(pem);
-  } else {
-    db.prepare(`INSERT INTO account (id, ${col}) VALUES (1, ?)`).run(pem);
-  }
+  store.account[which === 'staging' ? 'staging_key' : 'prod_key'] = pem;
+  persist();
 };
 
 // ---------- certs ----------
 const listCerts = () =>
-  db.prepare('SELECT * FROM certs ORDER BY created_at DESC').all();
+  [...store.certs].sort((a, b) => (b.created_at || 0) - (a.created_at || 0));
 
 const getCertByDomain = (domain) =>
-  db.prepare('SELECT * FROM certs WHERE domain = ?').get(domain.toLowerCase());
+  store.certs.find((c) => c.domain === String(domain || '').toLowerCase());
 
-const getCertById = (id) =>
-  db.prepare('SELECT * FROM certs WHERE id = ?').get(id);
+const getCertById = (id) => {
+  const n = Number(id);
+  return store.certs.find((c) => c.id === n);
+};
 
 const upsertCert = (data) => {
   const d = (data.domain || '').toLowerCase();
   const existing = getCertByDomain(d);
   if (existing) {
-    db.prepare(`
-      UPDATE certs SET email=?, san=?, status=?, cert_dir=?, issued_at=?,
-        expiry=?, last_renewed=?, renew_count=?, error=?
-      WHERE id=?
-    `).run(
-      data.email ?? existing.email,
-      data.san ?? existing.san,
-      data.status ?? existing.status,
-      data.cert_dir ?? existing.cert_dir,
-      data.issued_at ?? existing.issued_at,
-      data.expiry ?? existing.expiry,
-      data.last_renewed ?? existing.last_renewed,
-      data.renew_count ?? existing.renew_count,
-      data.error ?? existing.error,
-      existing.id
-    );
-    return getCertByDomain(d);
+    existing.email = data.email ?? existing.email;
+    existing.san = data.san ?? existing.san;
+    existing.status = data.status ?? existing.status;
+    existing.cert_dir = data.cert_dir ?? existing.cert_dir;
+    existing.issued_at = data.issued_at ?? existing.issued_at;
+    existing.expiry = data.expiry ?? existing.expiry;
+    existing.last_renewed = data.last_renewed ?? existing.last_renewed;
+    existing.renew_count = data.renew_count ?? existing.renew_count;
+    existing.error = data.error ?? existing.error;
+    persist();
+    return existing;
   }
-  const info = db.prepare(`
-    INSERT INTO certs (domain, email, san, status, cert_dir, issued_at, expiry, last_renewed, error)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(
-    d, data.email || null, data.san || null, data.status || 'pending',
-    data.cert_dir || null, data.issued_at || null, data.expiry || null,
-    data.last_renewed || null, data.error || null
-  );
-  return getCertById(info.lastInsertRowid);
+  store.seq += 1;
+  const row = {
+    id: store.seq,
+    domain: d,
+    email: data.email || null,
+    san: data.san || null,
+    status: data.status || 'pending',
+    cert_dir: data.cert_dir || null,
+    issued_at: data.issued_at || null,
+    expiry: data.expiry || null,
+    last_renewed: data.last_renewed || null,
+    renew_count: data.renew_count || 0,
+    error: data.error || null,
+    created_at: nowSec(),
+  };
+  store.certs.push(row);
+  persist();
+  return row;
 };
 
 const setCertStatus = (domain, status, error = null) => {
-  db.prepare('UPDATE certs SET status=?, error=? WHERE domain=?')
-    .run(status, error, domain.toLowerCase());
+  const row = getCertByDomain(domain);
+  if (!row) return;
+  row.status = status;
+  row.error = error;
+  persist();
 };
 
 const deleteCert = (id) => {
-  const row = getCertById(id);
-  if (row && row.cert_dir && fs.existsSync(row.cert_dir)) {
+  const n = Number(id);
+  const idx = store.certs.findIndex((c) => c.id === n);
+  if (idx === -1) return undefined;
+  const row = store.certs[idx];
+  if (row.cert_dir && fs.existsSync(row.cert_dir)) {
     fs.rmSync(row.cert_dir, { recursive: true, force: true });
   }
-  db.prepare('DELETE FROM certs WHERE id=?').run(id);
+  store.certs.splice(idx, 1);
+  persist();
   return row;
 };
 
 module.exports = {
-  db,
   DATA_DIR,
   getSetting, setSetting,
   getAccountKeys, saveAccountKey,

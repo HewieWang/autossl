@@ -13,7 +13,7 @@ const app = express();
 app.use(express.json({ limit: '1mb' }));
 app.use(express.static(path.join(__dirname, 'public')));
 
-const PORT = process.env.PORT || 3000;
+const PORT = process.env.PORT || 8000;
 
 // ---------- helpers ----------
 function parseDomain(input) {
@@ -199,6 +199,6 @@ app.get('/api/status', (req, res) => {
 
 // ---------- start ----------
 scheduler.start();
-app.listen(PORT, () => {
+app.listen(PORT, '0.0.0.0', () => {
   console.log(`\n  SSL 自动申请助手已启动: http://localhost:${PORT}\n`);
 });

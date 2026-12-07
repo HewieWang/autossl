@@ -14,7 +14,6 @@
   "dependencies": {
     "acme-client": "^5.4.0",
     "archiver": "^7.0.1",
-    "better-sqlite3": "^11.7.0",
     "express": "^4.21.2",
     "node-cron": "^3.0.3",
     "nodemailer": "^6.9.16"
