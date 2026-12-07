@@ -1,0 +1,22 @@
+{
+  "name": "ssl-auto-apply",
+  "version": "1.0.0",
+  "description": "自动申请 Let's Encrypt SSL 证书，到期前3天自动续期，证书打包 ZIP 发送到指定邮箱",
+  "main": "server.js",
+  "type": "commonjs",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "acme-client": "^5.4.0",
+    "archiver": "^7.0.1",
+    "better-sqlite3": "^11.7.0",
+    "express": "^4.21.2",
+    "node-cron": "^3.0.3",
+    "nodemailer": "^6.9.16"
+  }
+}

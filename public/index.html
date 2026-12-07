@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SSL 证书自动申请助手</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <h1>SSL 证书自动申请</h1>
+      <p class="sub">输入域名，其余自动完成 · 到期前 3 天自动续期 · 证书打包 ZIP 发送到邮箱</p>
+    </header>
+
+    <section class="card">
+      <div class="field">
+        <label>域名</label>
+        <input id="domain" type="text" placeholder="example.com  或  *.example.com" autocomplete="off" />
+      </div>
+      <div class="field">
+        <label>收件邮箱 <span class="muted">（证书 ZIP 将发送至此）</span></label>
+        <input id="email" type="email" placeholder="admin@example.com" autocomplete="off" />
+      </div>
+
+      <details class="adv">
+        <summary>高级设置（Cloudflare / SMTP）</summary>
+        <div class="grid2">
+          <div class="field">
+            <label>Cloudflare API Token</label>
+            <input id="cfToken" type="password" placeholder="Zone:DNS 编辑权限" autocomplete="off" />
+            <span class="hint">仅首次填写，自动保存。用于 DNS-01 校验，全自动添加/清理 TXT 记录。</span>
+          </div>
+          <div class="field">
+            <label>默认邮箱 <span class="muted">（自动填充用）</span></label>
+            <input id="defaultEmail" type="email" placeholder="your@email.com" autocomplete="off" />
+          </div>
+        </div>
+        <div class="grid3">
+          <div class="field"><label>SMTP 主机</label><input id="smtpHost" placeholder="smtp.qq.com" /></div>
+          <div class="field"><label>端口</label><input id="smtpPort" type="number" placeholder="465" /></div>
+          <div class="field"><label>加密</label>
+            <select id="smtpSecure"><option value="true">SSL/TLS</option><option value="false">STARTTLS</option></select>
+          </div>
+        </div>
+        <div class="grid3">
+          <div class="field"><label>发信账号</label><input id="smtpUser" placeholder="you@qq.com" /></div>
+          <div class="field"><label>发信密码/授权码</label><input id="smtpPass" type="password" placeholder="••••••••" /></div>
+          <div class="field"><label>发件人显示</label><input id="smtpFrom" placeholder="SSL助手 <you@qq.com>" /></div>
+        </div>
+        <div class="row">
+          <label class="check"><input id="staging" type="checkbox" /> 使用 Let's Encrypt 测试环境（不计入速率限制，建议调试时勾选）</label>
+          <button id="saveSettings" class="btn ghost">保存设置</button>
+          <button id="testEmail" class="btn ghost">发送测试邮件</button>
+        </div>
+      </details>
+
+      <button id="apply" class="btn primary block">申请 SSL 证书</button>
+    </section>
+
+    <section class="card">
+      <h2>申请日志</h2>
+      <pre id="log" class="log"></pre>
+    </section>
+
+    <section class="card">
+      <h2>证书列表</h2>
+      <table class="tbl">
+        <thead><tr><th>域名</th><th>状态</th><th>到期时间</th><th>收件邮箱</th><th>操作</th></tr></thead>
+        <tbody id="certBody"></tbody>
+      </table>
+      <p id="empty" class="empty muted">暂无证书记录</p>
+    </section>
+
+    <footer class="muted">数据仅保存在本机 · 证书签发后请妥善保管私钥</footer>
+  </div>
+  <script src="/app.js"></script>
+</body>
+</html>
