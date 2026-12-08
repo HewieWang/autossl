@@ -2,10 +2,10 @@ const path = require('path');
 const express = require('express');
 const {
   getSetting, setSetting,
-  listCerts, getCertByDomain, getCertById, upsertCert, setCertStatus, deleteCert,
+  listCerts, getCertById, upsertCert, setCertStatus, deleteCert,
 } = require('./src/db');
-const { issueCert } = require('./src/acme');
-const { buildZip, sendCertEmail, sendTestEmail } = require('./src/mailer');
+const { issueCert, getPendingChallenges, getToken } = require('./src/acme');
+const { buildZip, sendFeishuText, sendTestEmail, notifyCert } = require('./src/mailer');
 const scheduler = require('./src/scheduler');
 const log = require('./src/logger');
 
@@ -13,36 +13,50 @@ const app = express();
 app.use(express.json({ limit: '1mb' }));
 app.use(express.static(path.join(__dirname, 'public')));
 
-const PORT = process.env.PORT || 8000;
+const PORT = process.env.PORT || 3000;
+
+// ---------- 首次运行写入默认值 ----------
+const DEFAULT_WEBHOOK_URL = 'https://open.feishu.cn/open-apis/bot/v2/hook/f76a5d16-baa8-4991-9953-7697f4c0131d';
+const DEFAULT_WEBHOOK_SECRET = 'Objzv8tJ3RkSW2zKhfOuth';
+if (!getSetting('webhook')) {
+  setSetting('webhook', { url: DEFAULT_WEBHOOK_URL, secret: DEFAULT_WEBHOOK_SECRET });
+}
+if (!getSetting('mode')) setSetting('mode', 'http');
+if (getSetting('httpPort') == null) setSetting('httpPort', 80);
+if (getSetting('email') == null) setSetting('email', '');
 
 // ---------- helpers ----------
-function parseDomain(input) {
-  return String(input || '')
-    .toLowerCase()
+function normalizeDomain(s) {
+  return String(s || '')
     .trim()
+    .toLowerCase()
     .replace(/^https?:\/\//, '')
     .replace(/\/.*$/, '')
     .replace(/\.$/, '');
 }
 
-function computeSan(domain, includeWww) {
-  const san = [];
-  if (domain.startsWith('*.')) {
-    san.push(domain.replace('*.', '')); // 泛域名同时签发根域名
-  } else if (includeWww && domain.split('.').length === 2) {
-    san.push(`www.${domain}`); // 主域名自动签发 www 子域名
-  }
-  return san;
+function parseDomains(input) {
+  const raw = Array.isArray(input) ? input.join(',') : String(input || '');
+  const list = raw
+    .split(/[,，;；\s]+/)
+    .map(normalizeDomain)
+    .filter(Boolean);
+  return [...new Set(list)];
 }
 
-// 掩码展示，不回传敏感值
+const isDomain = (d) => /^(\*\.)?([a-z0-9-]+\.)+[a-z]{2,}$/.test(d);
+
 function maskSettings() {
+  const wh = getSetting('webhook') || {};
   const smtp = getSetting('smtp');
   return {
-    cfTokenSet: !!getSetting('cfToken'),
-    defaultEmail: getSetting('defaultEmail') || '',
+    email: getSetting('email') || '',
     staging: !!getSetting('staging'),
-    renewThresholdDays: 3,
+    mode: getSetting('mode') || 'http',
+    httpPort: getSetting('httpPort') ?? 80,
+    baseUrl: getSetting('baseUrl') || '',
+    webhookUrl: wh.url || '',
+    webhookSecretSet: !!wh.secret,
     smtp: smtp
       ? {
           host: smtp.host || '',
@@ -56,30 +70,52 @@ function maskSettings() {
   };
 }
 
+const issuing = new Set();
+
 // ---------- settings ----------
 app.get('/api/settings', (req, res) => res.json(maskSettings()));
 
 app.post('/api/settings', (req, res) => {
   const b = req.body || {};
-  if (typeof b.cfToken === 'string') {
-    // 空字符串表示不修改（保留原值），除非传了值
-    if (b.cfToken) setSetting('cfToken', b.cfToken);
-  }
-  if (typeof b.defaultEmail === 'string') setSetting('defaultEmail', b.defaultEmail);
+  if (typeof b.email === 'string') setSetting('email', b.email.trim());
+  if (typeof b.mode === 'string' && ['http', 'dns'].includes(b.mode)) setSetting('mode', b.mode);
+  if (b.httpPort != null) setSetting('httpPort', Number(b.httpPort) || 80);
+  if (typeof b.baseUrl === 'string') setSetting('baseUrl', b.baseUrl.trim().replace(/\/$/, ''));
   if (typeof b.staging === 'boolean') setSetting('staging', b.staging);
+
+  const wh = getSetting('webhook') || {};
+  let whChanged = false;
+  if (typeof b.webhookUrl === 'string' && b.webhookUrl.trim()) {
+    wh.url = b.webhookUrl.trim();
+    whChanged = true;
+  }
+  if (typeof b.webhookSecret === 'string' && b.webhookSecret.trim()) {
+    wh.secret = b.webhookSecret.trim();
+    whChanged = true;
+  }
+  if (whChanged) setSetting('webhook', wh);
+
   if (b.smtp && typeof b.smtp === 'object') {
     const existing = getSetting('smtp') || {};
     const merged = { ...existing, ...b.smtp };
-    // 密码为空且未变更时保留原密码
     if (!b.smtp.pass && existing.pass) merged.pass = existing.pass;
     setSetting('smtp', merged);
   }
   res.json({ ok: true });
 });
 
+app.post('/api/settings/test-webhook', async (req, res) => {
+  try {
+    await sendFeishuText('✅ SSL 证书助手连接成功，之后申请的证书结果会推送到这里。');
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(400).json({ ok: false, error: e.message });
+  }
+});
+
 app.post('/api/settings/test-email', async (req, res) => {
   try {
-    const to = req.body?.to || getSetting('defaultEmail');
+    const to = req.body?.to || getSetting('email');
     if (!to) throw new Error('请提供收件邮箱');
     const info = await sendTestEmail(to);
     res.json({ ok: true, messageId: info.messageId });
@@ -94,47 +130,64 @@ app.get('/api/certs', (req, res) => {
   res.json(listCerts());
 });
 
-// 申请证书（异步触发，立即返回，前端轮询状态）
-const issuing = new Set();
+app.get('/api/challenges/:domain', (req, res) => {
+  res.json(getPendingChallenges(req.params.domain));
+});
+
 app.post('/api/certs', async (req, res) => {
-  const domain = parseDomain(req.body?.domain);
-  if (!domain || !/^(\*\.)?([a-z0-9-]+\.)+[a-z]{2,}$/.test(domain)) {
-    return res.status(400).json({ ok: false, error: '域名格式不正确' });
+  const names = parseDomains(req.body?.domains || req.body?.domain);
+  if (!names.length) return res.status(400).json({ ok: false, error: '请输入至少一个域名' });
+  const bad = names.find((d) => !isDomain(d));
+  if (bad) return res.status(400).json({ ok: false, error: `域名格式不正确：${bad}` });
+
+  const mode = getSetting('mode') || 'http';
+  if (mode === 'http' && names.some((d) => d.startsWith('*.'))) {
+    return res.status(400).json({ ok: false, error: '泛域名（*.）必须使用 DNS 手动验证，请切换验证方式' });
   }
-  const email = req.body?.email || getSetting('defaultEmail');
-  if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+
+  const email = (req.body?.email || getSetting('email') || '').trim();
+  if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
     return res.status(400).json({ ok: false, error: '邮箱格式不正确' });
   }
-  if (issuing.has(domain)) {
+
+  const primary = names[0];
+  if (issuing.has(primary)) {
     return res.status(409).json({ ok: false, error: '该域名正在申请中，请稍候' });
   }
-  issuing.add(domain);
-  log.clear(domain);
-  log.info(domain, `收到申请请求，收件邮箱 ${email}`);
+  issuing.add(primary);
+  log.clear(primary);
+  log.info(primary, `收到申请：${names.join(', ')}`);
 
-  const includeWww = req.body?.includeWww !== false;
-  const san = computeSan(domain, includeWww);
-
-  // 初始化/重置记录
+  const san = names.slice(1);
+  if (email) setSetting('email', email);
   upsertCert({
-    domain,
-    email,
+    domain: primary,
+    email: email || null,
     san: san.length ? san.join(',') : null,
     status: 'pending',
     error: null,
   });
-  res.json({ ok: true, domain, san });
+  res.json({ ok: true, primary, names, mode });
 
-  // 后台执行
   (async () => {
+    const onState = (state, records) => {
+      if (state === 'awaiting_dns') setCertStatus(primary, 'awaiting_dns');
+      if (state === 'verifying') setCertStatus(primary, 'pending');
+      if (records) log.warn(primary, `共 ${records.length} 条 TXT 记录待添加`);
+    };
     try {
-      const staging = !!getSetting('staging');
-      const result = await issueCert(domain, san, staging);
+      const result = await issueCert(primary, names, {
+        staging: !!getSetting('staging'),
+        mode,
+        httpPort: getSetting('httpPort') || 80,
+        email: email || undefined,
+        onState,
+      });
       const now = Math.floor(Date.now() / 1000);
-      upsertCert({
-        domain,
-        email,
-        san: result.san,
+      const cert = upsertCert({
+        domain: primary,
+        email: email || null,
+        san: result.names.filter((n) => n !== primary).join(',') || null,
         status: 'valid',
         cert_dir: result.certDir,
         issued_at: now,
@@ -142,16 +195,18 @@ app.post('/api/certs', async (req, res) => {
         last_renewed: now,
         error: null,
       });
-      try {
-        await sendCertEmail(email, domain, result.certDir);
-      } catch (e) {
-        log.error(domain, `证书邮件发送失败: ${e.message}（仍可在页面下载 zip）`);
-      }
+      await notifyCert(cert, {
+        names: result.names,
+        expiry: result.expiry,
+        certDir: result.certDir,
+        baseUrl: getSetting('baseUrl'),
+        renewed: false,
+      });
     } catch (e) {
-      log.error(domain, `申请失败: ${e.message}`);
-      setCertStatus(domain, 'error', e.message);
+      log.error(primary, `申请失败：${e.message}`);
+      setCertStatus(primary, 'error', e.message);
     } finally {
-      issuing.delete(domain);
+      issuing.delete(primary);
     }
   })();
 });
@@ -193,12 +248,19 @@ app.get('/api/logs/:domain', (req, res) => {
   res.json(log.get(req.params.domain));
 });
 
+// 若用户在前面用 nginx 反代 80 端口，可把 /.well-known 转发到本服务
+app.get('/.well-known/acme-challenge/:token', (req, res) => {
+  const v = getToken(req.params.token);
+  if (v) return res.type('text/plain').send(v);
+  res.status(404).send('not found');
+});
+
 app.get('/api/status', (req, res) => {
-  res.json({ renewThresholdDays: 3, version: '1.0.0' });
+  res.json({ renewThresholdDays: 3, version: '2.0.0' });
 });
 
 // ---------- start ----------
 scheduler.start();
-app.listen(PORT, '0.0.0.0', () => {
+app.listen(PORT, () => {
   console.log(`\n  SSL 自动申请助手已启动: http://localhost:${PORT}\n`);
 });

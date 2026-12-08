@@ -1,7 +1,7 @@
 const cron = require('node-cron');
 const { listCerts, upsertCert, setCertStatus, getSetting } = require('./db');
 const { issueCert } = require('./acme');
-const { sendCertEmail } = require('./mailer');
+const { notifyCert } = require('./mailer');
 const log = require('./logger');
 
 const THREE_DAYS = 3 * 24 * 60 * 60; // 秒（数据库时间戳均为 Unix 秒）
@@ -12,8 +12,8 @@ function refreshStatuses() {
   const now = Math.floor(Date.now() / 1000);
   for (const c of listCerts()) {
     if (!c.expiry) continue;
-    let status = c.status;
-    if (c.status === 'error' || c.status === 'pending') continue;
+    if (['error', 'pending', 'awaiting_dns'].includes(c.status)) continue;
+    let status;
     if (now >= c.expiry) status = 'expired';
     else if (c.expiry - now <= THREE_DAYS) status = 'expiring';
     else status = 'valid';
@@ -27,11 +27,17 @@ async function renewCert(cert) {
   inProgress.add(key);
   try {
     const staging = !!getSetting('staging');
-    const san = cert.san ? cert.san.split(',').filter((s) => s !== cert.domain) : [];
-    log.info(cert.domain, `[自动续期] 到期时间 ${new Date(cert.expiry * 1000).toLocaleString()}，开始续期`);
-    const result = await issueCert(cert.domain, san, staging);
+    const mode = getSetting('mode') || 'http';
+    const names = [cert.domain, ...(cert.san ? cert.san.split(',') : []).filter(Boolean)];
+    log.info(cert.domain, `[自动续期] 到期时间 ${new Date(cert.expiry * 1000).toLocaleString()}，开始续期（${names.length} 个域名）`);
+    const result = await issueCert(cert.domain, names, {
+      staging,
+      mode,
+      httpPort: getSetting('httpPort') || 80,
+      email: cert.email || undefined,
+    });
     const now = Math.floor(Date.now() / 1000);
-    upsertCert({
+    const updated = upsertCert({
       domain: cert.domain,
       status: 'valid',
       cert_dir: result.certDir,
@@ -41,15 +47,16 @@ async function renewCert(cert) {
       renew_count: (cert.renew_count || 0) + 1,
       error: null,
     });
-    // 续期成功后重新发送 zip 到邮箱
-    try {
-      await sendCertEmail(cert.email, cert.domain, result.certDir);
-    } catch (e) {
-      log.error(cert.domain, `[自动续期] 邮件发送失败: ${e.message}`);
-    }
+    await notifyCert(updated, {
+      names: result.names,
+      expiry: result.expiry,
+      certDir: result.certDir,
+      baseUrl: getSetting('baseUrl'),
+      renewed: true,
+    });
     log.info(cert.domain, '[自动续期] 完成');
   } catch (e) {
-    log.error(cert.domain, `[自动续期] 失败: ${e.message}`);
+    log.error(cert.domain, `[自动续期] 失败：${e.message}`);
     setCertStatus(cert.domain, 'error', e.message);
   } finally {
     inProgress.delete(key);
@@ -58,9 +65,9 @@ async function renewCert(cert) {
 
 async function checkAndRenew() {
   refreshStatuses();
-  const now = Date.now();
+  const now = Math.floor(Date.now() / 1000);
   const due = listCerts().filter(
-    (c) => c.expiry && c.status !== 'pending' && c.expiry - now <= THREE_DAYS
+    (c) => c.expiry && !['pending', 'awaiting_dns'].includes(c.status) && c.expiry - now <= THREE_DAYS
   );
   for (const c of due) {
     await renewCert(c);
@@ -68,13 +75,11 @@ async function checkAndRenew() {
 }
 
 function start() {
-  // 启动后 30 秒先跑一次
   setTimeout(() => {
-    checkAndRenew().catch((e) => log.error('global', `启动检查失败: ${e.message}`));
+    checkAndRenew().catch((e) => log.error('global', `启动检查失败：${e.message}`));
   }, 30000);
-  // 每 6 小时检查一次
   cron.schedule('0 */6 * * *', () => {
-    checkAndRenew().catch((e) => log.error('global', `定时检查失败: ${e.message}`));
+    checkAndRenew().catch((e) => log.error('global', `定时检查失败：${e.message}`));
   });
   log.info('global', '自动续期调度已启动（每6小时检查，到期前3天自动续期）');
 }
