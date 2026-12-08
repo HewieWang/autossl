@@ -2,7 +2,7 @@ const path = require('path');
 const fs = require('fs');
 
 // 运行时数据保存在项目 data/ 目录（已加入 .gitignore），保证重启后证书记录不丢失
-const DATA_DIR = process.env.SSL_DATA_DIR || path.join(__dirname, '..', 'data');
+const DATA_DIR = process.env.SSL_DATA_DIR || path.join(process.env.TMPDIR || '/tmp', 'ssl-auto-apply', 'data');
 if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
 
 const STORE_FILE = path.join(DATA_DIR, 'store.json');

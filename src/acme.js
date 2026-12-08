@@ -6,7 +6,7 @@ const acme = require('acme-client');
 const { getAccountKeys, saveAccountKey } = require('./db');
 const log = require('./logger');
 
-const CERTS_DIR = path.join(__dirname, '..', 'certs');
+const CERTS_DIR = process.env.SSL_CERTS_DIR || path.join(process.env.TMPDIR || '/tmp', 'ssl-auto-apply', 'certs');
 if (!fs.existsSync(CERTS_DIR)) fs.mkdirSync(CERTS_DIR, { recursive: true });
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
