@@ -1,15 +1,22 @@
 const $ = (id) => document.getElementById(id);
-let lastAutoEmail = '';
-let emailTouched = false;
 let pollTimer = null;
+let lastLogDomain = null;
+
+// ---------- cookie 记忆 ----------
+function setCookie(k, v, days = 365) {
+  document.cookie = `${k}=${encodeURIComponent(v)}; max-age=${days * 86400}; path=/; SameSite=Lax`;
+}
+function getCookie(k) {
+  const m = document.cookie.match(new RegExp('(?:^|; )' + k + '=([^;]*)'));
+  return m ? decodeURIComponent(m[1]) : '';
+}
 
 // ---------- 工具 ----------
-const fmtDate = (ts) => (ts ? new Date(ts * 1000).toLocaleString('zh-CN') : '—');
 const fmtExpiry = (ts) => {
   if (!ts) return '—';
   const days = Math.ceil((ts * 1000 - Date.now()) / 86400000);
   const d = new Date(ts * 1000).toLocaleDateString('zh-CN');
-  return days <= 0 ? `${d}（已过期）` : `${d}（${days} 天后）`;
+  return days <= 0 ? `${d}（已过期）` : `${d}（${days} 天）`;
 };
 const api = async (url, opts) => {
   const r = await fetch(url, opts);
@@ -19,31 +26,18 @@ const api = async (url, opts) => {
   return j;
 };
 
-// ---------- 自动填充邮箱 ----------
-function suggestEmail() {
-  if (emailTouched) return;
-  const domain = $('domain').value.trim().toLowerCase();
-  const valid = /^(\*\.)?([a-z0-9-]+\.)+[a-z]{2,}$/.test(domain);
-  const def = window.__defaultEmail || '';
-  const sug = def || (valid ? `admin@${domain.replace('*.', '')}` : '');
-  if (sug && sug !== $('email').value) {
-    $('email').value = sug;
-    lastAutoEmail = sug;
-  }
-}
-$('domain').addEventListener('input', suggestEmail);
-$('email').addEventListener('input', () => {
-  if ($('email').value !== lastAutoEmail) emailTouched = true;
-});
-
 // ---------- 设置 ----------
+let settingsCache = {};
 async function loadSettings() {
   try {
     const s = await api('/api/settings');
-    window.__defaultEmail = s.defaultEmail || '';
-    $('defaultEmail').value = s.defaultEmail || '';
+    settingsCache = s;
+    $('mode').value = s.mode || 'http';
+    $('httpPort').value = s.httpPort ?? 80;
+    $('baseUrl').value = s.baseUrl || '';
     $('staging').checked = !!s.staging;
-    if (s.cfTokenSet) $('cfToken').placeholder = '••••••••（已保存，留空不修改）';
+    $('webhookUrl').value = s.webhookUrl || '';
+    if (s.webhookSecretSet) $('webhookSecret').placeholder = '••••••••（已保存，留空不修改）';
     if (s.smtp) {
       $('smtpHost').value = s.smtp.host || '';
       $('smtpPort').value = s.smtp.port || 465;
@@ -52,15 +46,21 @@ async function loadSettings() {
       $('smtpFrom').value = s.smtp.from || '';
       if (s.smtp.passSet) $('smtpPass').placeholder = '••••••••（已保存，留空不修改）';
     }
-    suggestEmail();
+    // 邮箱：cookie 优先，其次服务端记忆
+    const savedEmail = getCookie('ssl_email') || s.email || '';
+    if (savedEmail && !$('email').value) $('email').value = savedEmail;
   } catch (e) { /* 忽略 */ }
 }
 
 async function saveSettings() {
   const payload = {
-    cfToken: $('cfToken').value,
-    defaultEmail: $('defaultEmail').value,
+    email: $('email').value.trim(),
+    mode: $('mode').value,
+    httpPort: Number($('httpPort').value) || 80,
+    baseUrl: $('baseUrl').value.trim(),
     staging: $('staging').checked,
+    webhookUrl: $('webhookUrl').value.trim(),
+    webhookSecret: $('webhookSecret').value,
     smtp: {
       host: $('smtpHost').value,
       port: Number($('smtpPort').value) || 465,
@@ -70,63 +70,115 @@ async function saveSettings() {
       from: $('smtpFrom').value,
     },
   };
-  await api('/api/settings', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
-  window.__defaultEmail = payload.defaultEmail;
+  await api('/api/settings', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
+  });
+  if (payload.email) setCookie('ssl_email', payload.email);
 }
 
 // ---------- 申请 ----------
 $('apply').addEventListener('click', async () => {
-  const domain = $('domain').value.trim();
+  const domains = $('domains').value.trim();
   const email = $('email').value.trim();
-  if (!domain) return alert('请输入域名');
+  if (!domains) return alert('请输入域名');
   try {
     await saveSettings();
     $('apply').disabled = true;
-    $('log').textContent = '正在申请，请稍候（通常 30~90 秒）...\n';
-    const res = await api('/api/certs', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ domain, email, includeWww: true }) });
-    if (res.san && res.san.length) appendLog(`将同时签发：${res.san.join(', ')}`);
-    startPolling(domain);
+    $('dnsPanel').style.display = 'none';
+    $('log').textContent = '正在申请，请稍候...\n';
+    const res = await api('/api/certs', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ domains, email }),
+    });
+    lastLogDomain = res.primary;
+    startPolling(res.primary);
   } catch (e) {
-    appendLog('错误：' + e.message, 'error');
+    appendLog('错误：' + e.message);
     $('apply').disabled = false;
   }
 });
 
 $('saveSettings').addEventListener('click', async () => {
   try { await saveSettings(); appendLog('设置已保存'); }
-  catch (e) { appendLog('保存失败：' + e.message, 'error'); }
+  catch (e) { appendLog('保存失败：' + e.message); }
+});
+
+$('testWebhook').addEventListener('click', async () => {
+  try {
+    await saveSettings();
+    appendLog('正在发送飞书测试消息...');
+    await api('/api/settings/test-webhook', { method: 'POST' });
+    appendLog('✓ 飞书测试消息已发送，请查看群聊');
+  } catch (e) { appendLog('✗ 测试失败：' + e.message); }
 });
 
 $('testEmail').addEventListener('click', async () => {
-  const to = $('email').value.trim() || $('defaultEmail').value.trim();
-  if (!to) return alert('请先填写收件邮箱');
+  const to = $('email').value.trim();
+  if (!to) return alert('请先填写联系邮箱');
   try {
     await saveSettings();
-    appendLog('正在发送测试邮件到 ' + to + ' ...');
-    await api('/api/settings/test-email', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ to }) });
-    appendLog('测试邮件已发送，请查收（含垃圾箱）');
-  } catch (e) { appendLog('测试失败：' + e.message, 'error'); }
+    await api('/api/settings/test-email', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ to }),
+    });
+    appendLog('✓ 测试邮件已发送');
+  } catch (e) { appendLog('✗ 测试邮件失败：' + e.message); }
 });
 
-// ---------- 日志轮询 ----------
-function appendLog(line, level) {
+// ---------- 日志 & DNS 记录 ----------
+function appendLog(line) {
   const el = $('log');
-  el.textContent += (level === 'error' ? '✗ ' : '• ') + line + '\n';
+  el.textContent += '• ' + line + '\n';
   el.scrollTop = el.scrollHeight;
 }
-async function pollLogs(domain) {
+
+async function refreshLogs(domain) {
   try {
     const logs = await api('/api/logs/' + encodeURIComponent(domain));
-    $('log').textContent = logs.map((l) => `${new Date(l.t).toLocaleTimeString()} ${l.level.toUpperCase()} ${l.msg}`).join('\n') + '\n';
+    $('log').textContent = logs
+      .map((l) => `${new Date(l.t).toLocaleTimeString()} ${l.level.toUpperCase()} ${l.msg}`)
+      .join('\n') + '\n';
     $('log').scrollTop = $('log').scrollHeight;
   } catch (e) { /* 忽略 */ }
 }
 
-// ---------- 证书列表 ----------
-function statusTag(s) {
-  const map = { valid: '有效', expiring: '即将到期', expired: '已过期', pending: '申请中', error: '失败' };
-  return `<span class="tag ${s}">${map[s] || s}</span>`;
+async function refreshChallenges(domain, status) {
+  const panel = $('dnsPanel');
+  if (status !== 'awaiting_dns') { panel.style.display = 'none'; return; }
+  try {
+    const list = await api('/api/challenges/' + encodeURIComponent(domain));
+    if (!list.length) { panel.style.display = 'none'; return; }
+    panel.style.display = 'block';
+    const body = $('dnsBody');
+    body.innerHTML = '';
+    for (const r of list) {
+      const tr = document.createElement('tr');
+      tr.innerHTML = `<td><code>${r.name}</code></td><td>TXT</td><td><code>${r.value}</code></td>`;
+      body.appendChild(tr);
+    }
+  } catch (e) { /* 忽略 */ }
 }
+
+// ---------- 证书列表 ----------
+const STATUS = {
+  valid: ['有效', 'valid'],
+  expiring: ['即将到期', 'expiring'],
+  expired: ['已过期', 'expired'],
+  pending: ['申请中', 'pending'],
+  awaiting_dns: ['等待DNS', 'pending'],
+  error: ['失败', 'error'],
+};
+function statusTag(s) {
+  const [text, cls] = STATUS[s] || [s, 'pending'];
+  return `<span class="tag ${cls}">${text}</span>`;
+}
+function domainCell(c) {
+  const extra = c.san ? c.san.split(',').filter(Boolean) : [];
+  return extra.length
+    ? `${c.domain} <span class="muted">+${extra.length}</span><br><span class="hint">${extra.join(', ')}</span>`
+    : c.domain;
+}
+
 async function loadCerts() {
   try {
     const certs = await api('/api/certs');
@@ -136,12 +188,12 @@ async function loadCerts() {
     for (const c of certs) {
       const tr = document.createElement('tr');
       tr.innerHTML = `
-        <td>${c.domain}</td>
+        <td>${domainCell(c)}</td>
         <td>${statusTag(c.status)}</td>
         <td>${fmtExpiry(c.expiry)}</td>
-        <td>${c.email || '—'}</td>
+        <td class="muted">${c.email || '飞书'}</td>
         <td class="actions">
-          ${c.status === 'valid' || c.status === 'expiring' || c.status === 'expired' ? `<a class="btn sm" href="/api/certs/${c.id}/download">下载ZIP</a>` : ''}
+          ${['valid', 'expiring', 'expired'].includes(c.status) ? `<a class="btn sm" href="/api/certs/${c.id}/download">下载ZIP</a>` : ''}
           <button class="btn sm" data-renew="${c.id}">续期</button>
           <button class="btn sm" data-del="${c.id}">删除</button>
         </td>`;
@@ -158,33 +210,44 @@ async function renewCert(id) {
     await api(`/api/certs/${id}/renew`, { method: 'POST' });
     const certs = await api('/api/certs');
     const c = certs.find((x) => x.id == id);
-    if (c) startPolling(c.domain);
-  } catch (e) { appendLog('续期失败：' + e.message, 'error'); }
+    if (c) {
+      $('apply').disabled = true;
+      $('dnsPanel').style.display = 'none';
+      startPolling(c.domain);
+    }
+  } catch (e) { appendLog('续期失败：' + e.message); }
 }
+
 async function delCert(id) {
-  if (!confirm('确认删除该证书记录？（不影响已签发的证书，但本地文件会被清除）')) return;
+  if (!confirm('确认删除该证书记录？（本地证书文件也会删除）')) return;
   await api(`/api/certs/${id}`, { method: 'DELETE' });
   loadCerts();
 }
 
 function startPolling(domain) {
   if (pollTimer) clearInterval(pollTimer);
+  lastLogDomain = domain;
   let ticks = 0;
   pollTimer = setInterval(async () => {
-    await pollLogs(domain);
+    if (lastLogDomain) await refreshLogs(lastLogDomain);
     const certs = await loadCerts();
     const c = certs.find((x) => x.domain === domain);
+    if (c) await refreshChallenges(domain, c.status);
     ticks++;
-    if (c && (c.status === 'valid' || c.status === 'error' || c.status === 'expired')) {
-      clearInterval(pollTimer); pollTimer = null;
+    const done = c && ['valid', 'error', 'expired'].includes(c.status);
+    if (done || ticks > 600) {
+      clearInterval(pollTimer);
+      pollTimer = null;
       $('apply').disabled = false;
-      if (c.status === 'valid') appendLog('✓ 完成：证书已签发并发送至邮箱');
+      if (done && c.status === 'valid') appendLog('✓ 完成，结果已推送到飞书');
     }
-    if (ticks > 120) { clearInterval(pollTimer); pollTimer = null; $('apply').disabled = false; }
-  }, 2000);
+  }, 3000);
 }
 
 // ---------- 启动 ----------
 loadSettings();
-loadCerts();
+loadCerts().then((certs) => {
+  const busy = certs.find((c) => ['pending', 'awaiting_dns'].includes(c.status));
+  if (busy) startPolling(busy.domain);
+});
 setInterval(loadCerts, 15000);

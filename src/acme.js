@@ -1,72 +1,63 @@
 const fs = require('fs');
 const path = require('path');
+const http = require('http');
 const crypto = require('crypto');
 const acme = require('acme-client');
-const { getSetting, getAccountKeys, saveAccountKey } = require('./db');
+const { getAccountKeys, saveAccountKey } = require('./db');
 const log = require('./logger');
 
-const CERTS_DIR = path.join(process.env.TMPDIR || '/tmp', 'ssl-auto-apply', 'certs');
+const CERTS_DIR = path.join(__dirname, '..', 'certs');
 if (!fs.existsSync(CERTS_DIR)) fs.mkdirSync(CERTS_DIR, { recursive: true });
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-function b64url(buf) {
-  return Buffer.from(buf).toString('base64url');
-}
+// ---------- HTTP-01 挑战：内置最小 HTTP 服务 ----------
+const tokens = new Map(); // token -> keyAuthorization
+let httpServer = null;
+let httpServerPort = null;
 
-// ---------- Cloudflare DNS helpers ----------
-async function cfApi(token, method, url, body) {
-  const res = await fetch(`https://api.cloudflare.com/client/v4${url}`, {
-    method,
-    headers: {
-      Authorization: `Bearer ${token}`,
-      'Content-Type': 'application/json',
-    },
-    body: body ? JSON.stringify(body) : undefined,
+function startHttpChallengeServer(port) {
+  if (httpServer) return Promise.resolve(httpServerPort);
+  return new Promise((resolve, reject) => {
+    const srv = http.createServer((req, res) => {
+      const m = (req.url || '').match(/^\/\.well-known\/acme-challenge\/([^/?#]+)/);
+      const token = m ? decodeURIComponent(m[1]) : null;
+      if (token && tokens.has(token)) {
+        res.writeHead(200, { 'Content-Type': 'text/plain' });
+        res.end(tokens.get(token));
+        return;
+      }
+      res.writeHead(404, { 'Content-Type': 'text/plain' });
+      res.end('not found');
+    });
+    const onError = (err) => reject(err);
+    srv.once('error', onError);
+    srv.listen(port, () => {
+      srv.removeListener('error', onError);
+      httpServer = srv;
+      httpServerPort = port;
+      log.info('global', `HTTP-01 验证服务已启动，监听 ${port} 端口`);
+      resolve(port);
+    });
   });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok || data.success === false) {
-    const msg = (data.errors && data.errors[0] && data.errors[0].message) || JSON.stringify(data);
-    throw new Error(`Cloudflare API ${method} ${url} 失败: ${msg}`);
-  }
-  return data;
 }
 
-// 找到域名对应的 Cloudflare zone（最长后缀匹配）
-async function findZone(token, name) {
-  const data = await cfApi(token, 'GET', '/zones?per_page=50&status=active');
-  const zones = data.result || [];
-  let best = null;
-  for (const z of zones) {
-    const zn = z.name.toLowerCase();
-    if (name === zn || name.endsWith('.' + zn)) {
-      if (!best || zn.length > best.name.length) best = z;
-    }
-  }
-  if (!best) throw new Error(`在 Cloudflare 账号中未找到 ${name} 所属的 zone，请确认域名已接入 Cloudflare`);
-  return best;
+function isHttpServerRunning() {
+  return !!httpServer;
 }
 
-async function createTxt(token, zoneId, name, content) {
-  const data = await cfApi(token, 'POST', `/zones/${zoneId}/dns_records`, {
-    type: 'TXT',
-    name,
-    content,
-    ttl: 60,
-  });
-  return data.result.id;
+function getToken(token) {
+  return tokens.get(token) || null;
 }
 
-async function deleteTxt(token, zoneId, recordId) {
-  try {
-    await cfApi(token, 'DELETE', `/zones/${zoneId}/dns_records/${recordId}`);
-  } catch (e) {
-    // 清理失败不阻断主流程
-  }
+// ---------- 手动 DNS 模式：待处理记录 ----------
+const pending = new Map(); // 主域名 -> [{ name, value }]
+function getPendingChallenges(domain) {
+  return pending.get(String(domain || '').toLowerCase()) || [];
 }
 
-// 通过 Google DoH 验证 TXT 记录是否已生效
-async function waitDnsPropagation(name, value, timeoutMs = 120000) {
+// Google DoH 轮询 TXT 是否生效
+async function waitTxt(name, value, timeoutMs = 600000) {
   const start = Date.now();
   const url = `https://dns.google/resolve?name=${encodeURIComponent(name)}&type=TXT`;
   while (Date.now() - start < timeoutMs) {
@@ -74,18 +65,17 @@ async function waitDnsPropagation(name, value, timeoutMs = 120000) {
       const res = await fetch(url);
       const j = await res.json();
       const answers = (j.Answer || []).map((a) =>
-        String(a.data || '').replace(/^"|"$/g, '').replace(/\s+/g, '')
+        String(a.data || '').replace(/"/g, '').replace(/\s+/g, '')
       );
       if (answers.includes(value)) return true;
-    } catch (e) { /* 忽略 */ }
-    await sleep(4000);
+    } catch (e) { /* 网络抖动忽略 */ }
+    await sleep(5000);
   }
-  // 超时也继续，让 ACME 服务器自行校验（多数情况仍能通过）
   return false;
 }
 
 // ---------- ACME 客户端 ----------
-async function getClient(staging) {
+async function getClient(staging, contactEmail) {
   const keys = getAccountKeys();
   const which = staging ? 'staging' : 'prod';
   let accountKey = staging ? keys.staging_key : keys.prod_key;
@@ -99,95 +89,114 @@ async function getClient(staging) {
       : acme.directory.letsencrypt.production,
     accountKey: Buffer.from(accountKey),
   });
-  // 注册/获取账号
-  const email = getSetting('defaultEmail') || 'noreply@example.com';
   try {
     await client.createAccount({
-      email,
       termsOfServiceAgreed: true,
+      ...(contactEmail ? { contact: [`mailto:${contactEmail}`] } : {}),
     });
   } catch (e) {
-    // 账号已存在或无需重复注册
+    // 账号已存在时 createAccount 会抛错，忽略
   }
   return client;
 }
 
-// 把 fullchain 拆成 leaf + chain
 function splitChain(fullchainPem) {
   const blocks = acme.forge.splitPemChain(fullchainPem).map((s) => s.trim()).filter(Boolean);
-  const leaf = blocks[0] || '';
-  const chain = blocks.slice(1).join('\n');
-  return { leaf, chain };
+  return { leaf: blocks[0] || '', chain: blocks.slice(1).join('\n') };
 }
 
-// 解析证书到期时间（返回 Unix 秒，与数据库/前端保持一致）
 function certExpiry(pem) {
-  const { X509Certificate } = crypto;
-  const c = new X509Certificate(pem);
+  const c = new crypto.X509Certificate(pem);
   return Math.round(new Date(c.validTo).getTime() / 1000);
 }
 
 /**
- * 申请 / 续期证书
- * @param {string} domain 主域名
- * @param {string[]} san 额外 SAN（含 www 等）
- * @param {boolean} staging 是否使用 Let's Encrypt 测试环境
- * @returns {Promise<{certDir, expiry, fullchain, privkey, san}>}
+ * 申请 / 续期证书（支持多域名，一个证书多 SAN）
+ * @param {string} primary 主域名（证书文件名/记录名）
+ * @param {string[]} names 全部域名（含主域名）
+ * @param {object} opts { staging, mode: 'http'|'dns', httpPort, email, onState }
  */
-async function issueCert(domain, san = [], staging = false) {
-  const cfToken = getSetting('cfToken');
-  if (!cfToken) throw new Error('尚未配置 Cloudflare API Token，请先在下方填写');
+async function issueCert(primary, names, opts = {}) {
+  const {
+    staging = false,
+    mode = 'http',
+    httpPort = 80,
+    email = null,
+    onState = () => {},
+  } = opts;
 
-  const allNames = [domain, ...san.filter((s) => s && s !== domain)];
-  const d = domain.toLowerCase();
+  const allNames = [...new Set(names.map((n) => String(n).toLowerCase()))];
+  const d = String(primary).toLowerCase();
+  const unique = allNames.filter((n) => n !== d);
 
-  log.info(d, `开始申请证书：${allNames.join(', ')} (${staging ? '测试环境' : '生产环境'})`);
+  if (!allNames.length) throw new Error('没有可用的域名');
+  log.info(d, `开始申请：${allNames.join(', ')}（${staging ? '测试环境' : '生产环境'}，${mode === 'http' ? 'HTTP-01 自动验证' : 'DNS 手动验证'}）`);
 
-  const client = await getClient(staging);
+  // HTTP-01 需要先确保挑战服务在跑
+  if (mode === 'http') {
+    try {
+      await startHttpChallengeServer(Number(httpPort) || 80);
+    } catch (e) {
+      if (e.code === 'EADDRINUSE') {
+        throw new Error(`端口 ${httpPort} 已被占用，无法启动 HTTP-01 验证。请释放该端口，或在“验证方式”中选择 DNS 手动验证。`);
+      }
+      if (e.code === 'EACCES') {
+        throw new Error(`没有权限监听端口 ${httpPort}，请用 root 运行或选择 DNS 手动验证。`);
+      }
+      throw new Error(`启动 HTTP-01 验证服务失败：${e.message}`);
+    }
+  }
 
-  const [key, csr] = await acme.forge.createCsr({
-    commonName: d,
-    altNames: allNames.slice(1),
-  });
+  const client = await getClient(staging, email);
+  const [key, csr] = await acme.forge.createCsr({ commonName: d, altNames: unique });
   const privkeyPem = key.toString();
 
-  // 记录待清理的 DNS 记录：key = `${name}:${value}`
-  const records = new Map();
+  const dnsRecords = [];
 
   const challengeCreateFn = async (authz, challenge, keyAuthorization) => {
-    if (challenge.type !== 'dns-01') return;
-    const name = `_acme-challenge.${authz.identifier.value}`;
-    const hash = crypto.createHash('sha256').update(keyAuthorization).digest();
-    const value = b64url(hash);
-    const zone = await findZone(cfToken, authz.identifier.value);
-    log.info(d, `创建 TXT 记录 ${name} (zone=${zone.name})`);
-    const recordId = await createTxt(cfToken, zone.id, name, value);
-    records.set(`${name}:${value}`, { zoneId: zone.id, recordId });
-    await waitDnsPropagation(name, value);
+    const name = authz.identifier.value;
+    if (mode === 'http') {
+      if (challenge.type !== 'http-01') throw new Error(`无法为 ${name} 提供 http-01 挑战`);
+      tokens.set(challenge.token, keyAuthorization);
+      log.info(d, `[${name}] 已就绪 HTTP-01 校验文件，等待 CA 验证...`);
+      return;
+    }
+    // DNS 手动模式
+    if (challenge.type !== 'dns-01') throw new Error(`无法为 ${name} 提供 dns-01 挑战`);
+    const record = { name: `_acme-challenge.${name}`, value: keyAuthorization };
+    dnsRecords.push(record);
+    pending.set(d, dnsRecords);
+    log.warn(d, `[${name}] 请添加 TXT 记录：${record.name} = ${record.value}`);
+    onState('awaiting_dns', dnsRecords);
+    const ok = await waitTxt(record.name, record.value);
+    if (!ok) {
+      throw new Error(`等待 TXT 记录生效超时（10分钟）：${record.name}。请确认记录已添加后重试。`);
+    }
+    log.info(d, `[${name}] TXT 记录已生效`);
   };
 
-  const challengeRemoveFn = async (authz, challenge, keyAuthorization) => {
-    if (challenge.type !== 'dns-01') return;
-    const name = `_acme-challenge.${authz.identifier.value}`;
-    const hash = crypto.createHash('sha256').update(keyAuthorization).digest();
-    const value = b64url(hash);
-    const rec = records.get(`${name}:${value}`);
-    if (rec) {
-      await deleteTxt(cfToken, rec.zoneId, rec.recordId);
-      records.delete(`${name}:${value}`);
-      log.info(d, `已清理 TXT 记录 ${name}`);
+  const challengeRemoveFn = async (authz, challenge) => {
+    if (mode === 'http') {
+      tokens.delete(challenge.token);
+    } else {
+      const left = dnsRecords.filter((r) => r.name !== `_acme-challenge.${authz.identifier.value}`);
+      dnsRecords.length = 0;
+      dnsRecords.push(...left);
+      pending.set(d, left);
     }
   };
 
   try {
+    onState('verifying', null);
     const fullchain = await client.auto({
       csr,
-      email: getSetting('defaultEmail') || undefined,
+      ...(email ? { email } : {}),
       termsOfServiceAgreed: true,
-      challengePriority: ['dns-01'],
+      challengePriority: [mode === 'http' ? 'http-01' : 'dns-01'],
       challengeCreateFn,
       challengeRemoveFn,
     });
+
     const { leaf, chain } = splitChain(fullchain);
     const expiry = certExpiry(leaf);
 
@@ -199,17 +208,22 @@ async function issueCert(domain, san = [], staging = false) {
     fs.writeFileSync(path.join(certDir, 'chain.pem'), chain);
     fs.writeFileSync(
       path.join(certDir, 'info.txt'),
-      `domain: ${d}\nSAN: ${allNames.join(', ')}\nissued: ${new Date().toISOString()}\nexpiry: ${new Date(expiry * 1000).toISOString()}\n`
+      `domain: ${d}\nSAN: ${allNames.join(', ')}\nissued: ${new Date().toISOString()}\nexpiry: ${new Date(expiry * 1000).toISOString()}\n验证方式: ${mode}\n`
     );
 
     log.info(d, `证书申请成功，到期时间 ${new Date(expiry * 1000).toLocaleString()}`);
-    return { certDir, expiry, fullchain, privkey: privkeyPem, san: allNames.join(',') };
+    return { certDir, expiry, fullchain, privkey: privkeyPem, names: allNames };
   } finally {
-    // 兜底清理
-    for (const rec of records.values()) {
-      await deleteTxt(cfToken, rec.zoneId, rec.recordId);
-    }
+    pending.delete(d);
+    for (const t of [...tokens.keys()]) tokens.delete(t);
   }
 }
 
-module.exports = { issueCert, certExpiry, CERTS_DIR };
+module.exports = {
+  issueCert,
+  certExpiry,
+  CERTS_DIR,
+  getPendingChallenges,
+  getToken,
+  isHttpServerRunning,
+};

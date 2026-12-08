@@ -10,52 +10,81 @@
   <div class="wrap">
     <header>
       <h1>SSL 证书自动申请</h1>
-      <p class="sub">输入域名，其余自动完成 · 到期前 3 天自动续期 · 证书打包 ZIP 发送到邮箱</p>
+      <p class="sub">输入域名，自动申请 Let's Encrypt 证书 · 到期前 3 天自动续期 · 结果推送到飞书</p>
     </header>
 
     <section class="card">
       <div class="field">
-        <label>域名</label>
-        <input id="domain" type="text" placeholder="example.com  或  *.example.com" autocomplete="off" />
+        <label>域名 <span class="muted">（支持多个，用逗号或换行分隔）</span></label>
+        <textarea id="domains" rows="2" placeholder="aaa.xxx.com, b.aaa.com&#10;或&#10;*.example.com"></textarea>
+        <span class="hint">多个域名会签发到同一张证书（多 SAN），例如 aaa.xxx.com 与 b.aaa.com</span>
       </div>
-      <div class="field">
-        <label>收件邮箱 <span class="muted">（证书 ZIP 将发送至此）</span></label>
-        <input id="email" type="email" placeholder="admin@example.com" autocomplete="off" />
+
+      <div class="grid2">
+        <div class="field">
+          <label>联系邮箱 <span class="muted">（可选，自动记住）</span></label>
+          <input id="email" type="email" placeholder="admin@example.com" autocomplete="off" />
+        </div>
+        <div class="field">
+          <label>验证方式</label>
+          <select id="mode">
+            <option value="http">HTTP-01 · 全自动（域名需解析到本机 80 端口）</option>
+            <option value="dns">DNS · 手动添加 TXT 记录</option>
+          </select>
+        </div>
       </div>
 
       <details class="adv">
-        <summary>高级设置（Cloudflare / SMTP）</summary>
-        <div class="grid2">
-          <div class="field">
-            <label>Cloudflare API Token</label>
-            <input id="cfToken" type="password" placeholder="Zone:DNS 编辑权限" autocomplete="off" />
-            <span class="hint">仅首次填写，自动保存。用于 DNS-01 校验，全自动添加/清理 TXT 记录。</span>
-          </div>
-          <div class="field">
-            <label>默认邮箱 <span class="muted">（自动填充用）</span></label>
-            <input id="defaultEmail" type="email" placeholder="your@email.com" autocomplete="off" />
-          </div>
+        <summary>高级设置（飞书通知 / 端口 / 邮件）</summary>
+
+        <div class="field">
+          <label>飞书群机器人 Webhook</label>
+          <input id="webhookUrl" type="text" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..." />
+          <span class="hint">证书申请成功、自动续期后都会推送到这个群。已预填默认地址。</span>
         </div>
         <div class="grid3">
-          <div class="field"><label>SMTP 主机</label><input id="smtpHost" placeholder="smtp.qq.com" /></div>
-          <div class="field"><label>端口</label><input id="smtpPort" type="number" placeholder="465" /></div>
-          <div class="field"><label>加密</label>
-            <select id="smtpSecure"><option value="true">SSL/TLS</option><option value="false">STARTTLS</option></select>
-          </div>
+          <div class="field"><label>签名密钥 <span class="muted">（可选）</span></label><input id="webhookSecret" type="password" placeholder="机器人开启签名校验时填写" /></div>
+          <div class="field"><label>HTTP-01 监听端口</label><input id="httpPort" type="number" placeholder="80" /></div>
+          <div class="field"><label>公网访问地址 <span class="muted">（可选）</span></label><input id="baseUrl" placeholder="https://ssl.example.com" /></div>
         </div>
-        <div class="grid3">
-          <div class="field"><label>发信账号</label><input id="smtpUser" placeholder="you@qq.com" /></div>
-          <div class="field"><label>发信密码/授权码</label><input id="smtpPass" type="password" placeholder="••••••••" /></div>
-          <div class="field"><label>发件人显示</label><input id="smtpFrom" placeholder="SSL助手 <you@qq.com>" /></div>
-        </div>
+        <p class="hint">公网地址用于在飞书通知里生成“下载证书 ZIP”按钮；不填则消息提示到网页下载。</p>
+
         <div class="row">
-          <label class="check"><input id="staging" type="checkbox" /> 使用 Let's Encrypt 测试环境（不计入速率限制，建议调试时勾选）</label>
+          <label class="check"><input id="staging" type="checkbox" /> 使用 Let's Encrypt 测试环境（调试用，不会签发可信证书）</label>
           <button id="saveSettings" class="btn ghost">保存设置</button>
-          <button id="testEmail" class="btn ghost">发送测试邮件</button>
+          <button id="testWebhook" class="btn ghost">测试飞书通知</button>
         </div>
+
+        <details class="adv inner">
+          <summary>可选：同时发送证书 ZIP 到邮箱（SMTP）</summary>
+          <div class="grid3">
+            <div class="field"><label>SMTP 主机</label><input id="smtpHost" placeholder="smtp.qq.com" /></div>
+            <div class="field"><label>端口</label><input id="smtpPort" type="number" placeholder="465" /></div>
+            <div class="field"><label>加密</label>
+              <select id="smtpSecure"><option value="true">SSL/TLS</option><option value="false">STARTTLS</option></select>
+            </div>
+          </div>
+          <div class="grid3">
+            <div class="field"><label>发信账号</label><input id="smtpUser" placeholder="you@qq.com" /></div>
+            <div class="field"><label>密码 / 授权码</label><input id="smtpPass" type="password" placeholder="留空表示不修改" /></div>
+            <div class="field"><label>发件人显示</label><input id="smtpFrom" placeholder="SSL助手 <you@qq.com>" /></div>
+          </div>
+          <div class="row">
+            <button id="testEmail" class="btn ghost">发送测试邮件</button>
+          </div>
+        </details>
       </details>
 
       <button id="apply" class="btn primary block">申请 SSL 证书</button>
+    </section>
+
+    <section id="dnsPanel" class="card" style="display:none">
+      <h2>需要添加的 DNS 记录</h2>
+      <p class="hint">请到域名解析后台添加以下 TXT 记录，添加后系统会自动检测并继续，无需手动刷新。</p>
+      <table class="tbl">
+        <thead><tr><th>主机记录</th><th>记录类型</th><th>记录值</th></tr></thead>
+        <tbody id="dnsBody"></tbody>
+      </table>
     </section>
 
     <section class="card">
@@ -66,7 +95,7 @@
     <section class="card">
       <h2>证书列表</h2>
       <table class="tbl">
-        <thead><tr><th>域名</th><th>状态</th><th>到期时间</th><th>收件邮箱</th><th>操作</th></tr></thead>
+        <thead><tr><th>域名</th><th>状态</th><th>到期时间</th><th>通知</th><th>操作</th></tr></thead>
         <tbody id="certBody"></tbody>
       </table>
       <p id="empty" class="empty muted">暂无证书记录</p>
